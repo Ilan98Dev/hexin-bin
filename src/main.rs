@@ -43,6 +43,8 @@ const CONFIG_DIRS: &[&str] = &[
 const EXTRA_FILES: &[&str] = &[
     ".local/bin/hexin-theme-sync",
     ".local/bin/hexin-matugen-apply",
+    ".local/bin/hexin-snapshot",
+    ".local/bin/hexin-diagnostics",
 ];
 
 /// Files that `materialize` never overwrites unless `--force-settings` is used.
@@ -944,6 +946,8 @@ fn cmd_doctor(json: bool, strict: bool) -> Result<()> {
         config.join("matugen/templates"),
         home.join(".local/bin/hexin-matugen-apply"),
         home.join(".local/bin/hexin-theme-sync"),
+        home.join(".local/bin/hexin-snapshot"),
+        home.join(".local/bin/hexin-diagnostics"),
     ];
 
     let required_bins = [
@@ -983,6 +987,11 @@ fn cmd_doctor(json: bool, strict: bool) -> Result<()> {
         "paru",
         "upower",
         "git",
+        "pkexec",
+        "btrfs",
+        "snapper",
+        "checkupdates",
+        "lspci",
     ];
 
     for path in required_paths {
