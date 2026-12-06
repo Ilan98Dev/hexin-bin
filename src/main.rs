@@ -18,7 +18,7 @@
 use chrono::Local;
 use clap::{Parser, Subcommand};
 use std::fs::{self, OpenOptions};
-use std::io::{self, IsTerminal};
+use std::io::{self, IsTerminal, Write};
 use std::os::unix::fs::PermissionsExt;
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -226,6 +226,7 @@ fn cmd_update(dry_run: bool, check: bool, yes: bool) -> Result<()> {
             ),
             None => warn("Flatpak is not installed; skipping the Flatpak update"),
         }
+        println!("[dry-run] hexin materialize --force (will ask before replacing ~/.config/hypr)");
         return Ok(());
     }
 
@@ -234,48 +235,69 @@ fn cmd_update(dry_run: bool, check: bool, yes: bool) -> Result<()> {
         return cmd_check_updates();
     }
 
-    // Cache sudo credentials once so the update does not stop halfway through.
-    let sudo = Command::new("sudo").arg("-v").status();
-    match sudo {
-        Ok(status) if status.success() => {}
-        Ok(_) => return Err("sudo authentication failed".into()),
-        Err(error) => return Err(format!("could not run sudo: {error}").into()),
-    }
-
-    let mut pacman = vec!["pacman", "-Syu"];
-    if yes {
-        pacman.push("--noconfirm");
-    }
-    println!("{} Updating official packages…", green("=>"));
-    run_step("sudo", &pacman)?;
-
-    println!("{} Updating AUR packages…", green("=>"));
-    match aur {
-        Some(helper) => {
-            let mut args = vec!["-Sua"];
-            if yes {
-                args.push("--noconfirm");
-            }
-            run_step(helper, &args)?;
+    let update = (|| -> Result<()> {
+        // Cache sudo credentials once so the update does not stop halfway through.
+        let sudo = Command::new("sudo").arg("-v").status();
+        match sudo {
+            Ok(status) if status.success() => {}
+            Ok(_) => return Err("sudo authentication failed".into()),
+            Err(error) => return Err(format!("could not run sudo: {error}").into()),
         }
-        None => warn("no AUR helper (`yay` or `paru`) found; skipping the AUR update"),
-    }
 
-    println!("{} Updating Flatpak packages…", green("=>"));
-    match flatpak {
-        Some(_) => {
-            let mut args = vec!["update"];
-            if yes {
-                args.push("--noninteractive");
-            }
-            run_step("flatpak", &args)?;
+        let mut pacman = vec!["pacman", "-Syu"];
+        if yes {
+            pacman.push("--noconfirm");
         }
-        None => warn("Flatpak is not installed; skipping the Flatpak update"),
-    }
+        println!("{} Updating official packages…", green("=>"));
+        run_step("sudo", &pacman)?;
 
-    println!("{}", green("Updates complete."));
-    if reboot_required() {
-        println!("Reboot recommended: the running kernel no longer matches /usr/lib/modules.");
+        println!("{} Updating AUR packages…", green("=>"));
+        match aur {
+            Some(helper) => {
+                let mut args = vec!["-Sua"];
+                if yes {
+                    args.push("--noconfirm");
+                }
+                run_step(helper, &args)?;
+            }
+            None => warn("no AUR helper (`yay` or `paru`) found; skipping the AUR update"),
+        }
+
+        println!("{} Updating Flatpak packages…", green("=>"));
+        match flatpak {
+            Some(_) => {
+                let mut args = vec!["update"];
+                if yes {
+                    args.push("--noninteractive");
+                }
+                run_step("flatpak", &args)?;
+            }
+            None => warn("Flatpak is not installed; skipping the Flatpak update"),
+        }
+
+        println!("{}", green("Updates complete."));
+        if reboot_required() {
+            println!("Reboot recommended: the running kernel no longer matches /usr/lib/modules.");
+        }
+        Ok(())
+    })();
+
+    // Always finish by refreshing the shipped configs. This picks up a new
+    // shell/QML release without touching hand-edited settings, and asks before
+    // replacing ~/.config/hypr (default: keep it).
+    println!("{} Refreshing the Hexin configs…", green("=>"));
+    let refresh = cmd_materialize(
+        Path::new(DEFAULT_CONFIGS_SRC),
+        Path::new(DEFAULT_BIN_SRC),
+        true,
+        false,
+        false,
+        false,
+    );
+
+    update?;
+    if let Err(error) = refresh {
+        warn(&format!("could not refresh the Hexin configs: {error}"));
     }
     Ok(())
 }
@@ -370,6 +392,32 @@ struct CopyStats {
     kept: usize,
 }
 
+/// Ask before replacing the Hyprland tree. `N` is the default: pressing Enter
+/// (or running without a terminal) keeps the user's hand-edited ~/.config/hypr.
+fn confirm_hypr_materialize(dry_run: bool) -> Result<bool> {
+    if dry_run {
+        println!(
+            "{} ~/.config/hypr (would ask before overwriting; default: keep)",
+            yellow("plan")
+        );
+        return Ok(false);
+    }
+    if !io::stdin().is_terminal() {
+        println!(
+            "{} ~/.config/hypr (no terminal to confirm; kept your config)",
+            yellow("keep")
+        );
+        return Ok(false);
+    }
+
+    print!("Do you want to materialize ~/.config/hypr (your changes will be lost)? [y/N] ");
+    io::stdout().flush()?;
+    let mut answer = String::new();
+    io::stdin().read_line(&mut answer)?;
+    let answer = answer.trim().to_ascii_lowercase();
+    Ok(answer == "y" || answer == "yes")
+}
+
 fn cmd_materialize(
     src: &Path,
     bin_src: &Path,
@@ -391,9 +439,15 @@ fn cmd_materialize(
     let mode = CopyMode { force, dry_run };
     let protected: &[&str] = if force_settings { &[] } else { PROTECTED_FILES };
 
+    // Hyprland is the one tree users are expected to hand-edit. Never replace
+    // it just because --force was passed: ask, with "keep" as the default.
+    let include_hypr = confirm_hypr_materialize(dry_run)?;
+    let skip_top: &[&str] = if include_hypr { &[] } else { &["hypr"] };
+
     // Hyprland reads hyprland.conf in preference to the Lua config, so a
-    // leftover hyprland.conf would silently disable Hexin.
-    if src.join("hypr/hyprland.lua").is_file() {
+    // leftover hyprland.conf would silently disable Hexin. Only touch that
+    // tree when the user has agreed to materialize it.
+    if include_hypr && src.join("hypr/hyprland.lua").is_file() {
         move_legacy_hyprland_conf(&dst, dry_run)?;
     }
 
@@ -408,7 +462,7 @@ fn cmd_materialize(
     }
 
     let mut stats = CopyStats::default();
-    copy_tree(src, src, &dst, mode, protected, &mut stats)?;
+    copy_tree(src, src, &dst, mode, protected, skip_top, &mut stats)?;
 
     let bin_dst = home.join(".local/bin");
     let (bin_written, bin_skipped) = copy_helper_scripts(bin_src, &bin_dst, mode)?;
@@ -487,6 +541,7 @@ fn copy_tree(
     dst_base: &Path,
     mode: CopyMode,
     protected: &[&str],
+    skip_top: &[&str],
     stats: &mut CopyStats,
 ) -> Result<()> {
     for entry in fs::read_dir(current)
@@ -495,6 +550,14 @@ fn copy_tree(
         let entry = entry?;
         let path = entry.path();
         let rel = path.strip_prefix(root)?;
+
+        // Whole top-level trees can be opted out (currently ~/.config/hypr).
+        if rel.components().count() == 1
+            && skip_top.iter().any(|name| rel == Path::new(*name))
+        {
+            continue;
+        }
+
         let target = dst_base.join(rel);
         let file_type = entry.file_type()?;
 
@@ -503,7 +566,7 @@ fn copy_tree(
                 fs::create_dir_all(&target)
                     .map_err(|error| format!("could not create {}: {error}", target.display()))?;
             }
-            copy_tree(root, &path, dst_base, mode, protected, stats)?;
+            copy_tree(root, &path, dst_base, mode, protected, skip_top, stats)?;
             continue;
         }
 
@@ -640,7 +703,7 @@ fn cmd_backup(dst: Option<PathBuf>) -> Result<()> {
         }
         let target = backup_dir.join(name);
         fs::create_dir_all(&target)?;
-        copy_tree(&source, &source, &target, mode, &[], &mut stats)?;
+        copy_tree(&source, &source, &target, mode, &[], &[], &mut stats)?;
     }
 
     stats.written += backup_extra_files(&home, &backup_dir)?;
@@ -783,7 +846,7 @@ fn cmd_restore(src: Option<PathBuf>, force: bool, list: bool) -> Result<()> {
         }
         let target = config.join(name);
         fs::create_dir_all(&target)?;
-        copy_tree(&source, &source, &target, mode, &[], &mut stats)?;
+        copy_tree(&source, &source, &target, mode, &[], &[], &mut stats)?;
     }
     let (extra_written, extra_skipped) = restore_extra_files(&home, &backup_dir, mode)?;
     stats.written += extra_written;
@@ -1316,7 +1379,7 @@ mod tests {
             dry_run: false,
         };
         let mut stats = CopyStats::default();
-        copy_tree(&src, &src, &dst, mode, PROTECTED_FILES, &mut stats).unwrap();
+        copy_tree(&src, &src, &dst, mode, PROTECTED_FILES, &[], &mut stats).unwrap();
         assert_eq!(
             fs::read_to_string(dst.join("hexin/settings.json")).unwrap(),
             "shipped"
@@ -1325,12 +1388,38 @@ mod tests {
 
         fs::write(dst.join("hexin/settings.json"), "user").unwrap();
         let mut stats = CopyStats::default();
-        copy_tree(&src, &src, &dst, mode, PROTECTED_FILES, &mut stats).unwrap();
+        copy_tree(&src, &src, &dst, mode, PROTECTED_FILES, &[], &mut stats).unwrap();
         assert_eq!(
             fs::read_to_string(dst.join("hexin/settings.json")).unwrap(),
             "user"
         );
         assert_eq!(stats.kept, 1);
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn skipped_top_level_tree_is_left_alone() {
+        let root = scratch("skip-hypr");
+        let src = root.join("src");
+        let dst = root.join("dst");
+        fs::create_dir_all(src.join("hypr/hexin")).unwrap();
+        fs::create_dir_all(src.join("quickshell/hexin")).unwrap();
+        fs::write(src.join("hypr/hexin/80-input.lua"), "shipped").unwrap();
+        fs::write(src.join("quickshell/hexin/shell.qml"), "shipped").unwrap();
+
+        let mode = CopyMode {
+            force: true,
+            dry_run: false,
+        };
+        let mut stats = CopyStats::default();
+        copy_tree(&src, &src, &dst, mode, PROTECTED_FILES, &["hypr"], &mut stats).unwrap();
+
+        assert!(!dst.join("hypr").exists());
+        assert_eq!(
+            fs::read_to_string(dst.join("quickshell/hexin/shell.qml")).unwrap(),
+            "shipped"
+        );
+        assert_eq!(stats.written, 1);
         fs::remove_dir_all(root).unwrap();
     }
 
